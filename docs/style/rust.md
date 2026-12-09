@@ -44,9 +44,10 @@ in it is a named step.
 5. **Cleanup through ownership.** `Drop` and scoped values release resources. A step that
    consumes its state (`fn finish(self, ...)`) makes reuse after the end a compile error.
 6. **One loop for stream reading.** Stream reading is one reusable I/O step. A provider
-   supplies a state type with `start() -> Event`,
-   `push(&mut self, event, &mut Vec<Event>) -> Result<(), Failure>` and
-   `finish(self, raw_body: &str) -> Result<Message, Failure>` (the raw body feeds the
+   supplies a state type with `start(&self, now: i64) -> Event`,
+   `push(&mut self, event, now: i64, &mut Vec<Event>) -> Result<(), Failure>` and
+   `finish(self, raw_body: &str, now: i64) -> Result<Message, Failure>`; the pump reads
+   the clock and passes `now`, so the state holds no clock (the raw body feeds the
    empty-response diagnostic). One generic pump owns read, cancellation checks (before
    each read and between events), keepalive, emitting progress events and the
    end-of-input flush, and returns `Result<Message, Failure>`. Providers do not copy that
@@ -82,27 +83,28 @@ pub fn finish(mut self, raw_body: &str, out: &mut Vec<Event>) {
 ## Stream reading: after
 
 ```rust
-pub fn push(&mut self, event: ProviderEvent, out: &mut Vec<Event>) -> Result<(), Failure> {
+pub fn push(&mut self, event: ProviderEvent, now: i64, out: &mut Vec<Event>) -> Result<(), Failure> {
     match event {
         ProviderEvent::ApiError(reason) => return Err(Failure::Api(reason)),
-        ProviderEvent::BlockDelta { index, delta } => self.extend(index, delta, out),
+        ProviderEvent::BlockDelta { index, delta } => self.extend(index, delta, now, out),
         ProviderEvent::Unknown => {}
         ...
     }
     Ok(())
 }
 
-pub fn finish(mut self, raw_body: &str) -> Result<Message, Failure> {
+pub fn finish(mut self, raw_body: &str, now: i64) -> Result<Message, Failure> {
     ...
     if self.completed.is_empty() {
         return Err(Failure::Empty(empty_response_reason(raw_body)));
     }
-    Ok(self.message())
+    Ok(self.message(now))
 }
 ```
 
 The pump is an I/O step like any other. It decodes each payload (`decode(&data)?`), calls
-`push`, drains `out` to the consumer, and at end of input returns `state.finish(&raw_body)`.
+`push` with the current time, drains `out` to the consumer, and at end of input returns
+`state.finish(&raw_body, now())`.
 It emits no terminal event. The outer function settles HTTP and stream failures in one
 place:
 
