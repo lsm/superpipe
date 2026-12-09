@@ -1,0 +1,189 @@
+# Go coding style: steps, one outcome
+
+Use this style when a function does several things in sequence and any of them can fail:
+request handling, stream reading, multi-stage parsing, goroutine workers. Do not use it for
+small helpers, straight-line glue, or hot loops where splitting forces extra allocations.
+
+The idea: a function is an ordered list of steps. A step is either a decision (data in,
+data out) or one I/O concern (send a request, read a chunk, write a file, push an event).
+Both kinds follow the same rules. The outer function runs the steps in order and settles
+success or failure in one place. It stays short because every decision and every I/O call
+in it is a named step.
+
+Do not build a generic step runner (`func(ctx, []any) (any, error)`, registries keyed by
+string): Go cannot type-check it, so it moves errors from compile time to run time.
+
+## Rules
+
+1. **Typed steps.** A step takes concrete parameters and returns `(T, error)` or a typed
+   value. No `map[string]any`, `any` or `interface{}` past the decode boundary. Decode each
+   payload into a struct or a small sum type (a struct with a `kind` field, or a sealed
+   interface) first; steps switch on that.
+2. **A step is a decision or one I/O concern, never both.** A decision takes data and
+   returns data. It does no I/O, reads no clock and does not sleep, so it is tested without
+   mocks. An I/O step does one external job and follows every other rule here: typed input
+   and output, failure only through the one error channel, cancellation passed in, cleanup
+   next to acquisition, clock passed in. When an I/O step needs a policy (retry or not, how
+   long to wait, which fallback), it calls a decision function for it instead of deciding
+   inline. The outer function is the list of steps plus the one place that settles the
+   outcome. It may branch on a decision's result; it does not compute one. The rules are
+   the same for synchronous code and goroutines; only the call form changes. Cancellation
+   is `context.Context`, or the codebase's existing cancel func where the call chain
+   already uses one. A step that blocks takes it as the first argument.
+3. **One error channel per step.** A step reports failure only through its `error` return.
+   No side-channel flags on the state (`state.failedLate = true`) that the caller must
+   remember to check, and no `_ =` on an error unless ignoring it is correct and the
+   surrounding name says why.
+4. **One outcome.** Terminal events (done, error) are emitted in one place: the outer
+   function maps the final `(Message, error)` to exactly one of them. Steps never call
+   `sink.fail`. Nothing below the outer function publishes a terminal event.
+5. **Cleanup with `defer` next to the acquisition.** `defer` the release right after
+   acquiring a resource. The outer function owns anything that lives across steps.
+6. **One loop for stream reading.** Stream reading is one reusable I/O step. A provider
+   supplies a state type with `Start() Event`, `Push(data string, out *[]Event) error`
+   (decode first, then apply) and `Finish() (Message, error)`. One function owns read,
+   cancellation checks (before each read and between events), keepalive, emitting, the
+   end-of-input flush, and the terminal event. Providers do not copy that loop. A small
+   interface (or a generic function over a state type parameter) is enough; no reflection.
+
+## Stream reading: before
+
+```go
+func StreamProvider(sink *EventSink, model Model, opts Options, read ReadChunkFunc, cancelled CancelledFunc) {
+	state := newState(model)
+	sink.emit(state.startEvent())
+	parser := NewSSEParser()
+	for {
+		if pingDue(state.clock) {
+			sink.emit(Event{Kind: EventKeepalive})
+		}
+		if cancelled != nil && cancelled() {
+			sink.fail("request cancelled")
+			return
+		}
+		chunk, err := read()
+		if err != nil {
+			sink.fail("read error")
+			return
+		}
+		if len(chunk) == 0 {
+			break
+		}
+		events, err := parser.Feed(chunk)
+		...
+		for _, ev := range events {
+			state.applyData(ev.Data)
+			state.emitFor(sink)
+			if state.lateArguments {
+				sink.fail(LateArgumentsReason)
+				return
+			}
+		}
+	}
+	state.finish(sink)
+}
+```
+
+The same loop is copied into every provider.
+
+## Stream reading: after
+
+```go
+type streamState interface {
+	Start() Event
+	Push(data string, out *[]Event) error
+	Finish() (AssistantMessage, error)
+}
+
+func pump(ctx context.Context, sink *EventSink, s streamState, read ReadChunkFunc, clock Clock) {
+	msg, err := pumpEvents(ctx, sink, s, read, clock)
+	if err != nil {
+		sink.fail(err.Error())
+		return
+	}
+	sink.emit(Event{Kind: EventDone, Message: &msg})
+}
+
+func (s *openAIState) Push(data string, out *[]Event) error {
+	chunk, err := decodeChunk(data)
+	if err != nil {
+		return err
+	}
+	if chunk.lateArguments() {
+		return errLateArguments
+	}
+	s.apply(chunk, out)
+	return nil
+}
+```
+
+`pumpEvents` holds the read loop once: keepalive, cancellation, read, feed, `Push`, drain
+`out` to the sink, flush, and `Finish`.
+
+## Request path: before
+
+```go
+func (d Discoverer) cacheThenProbe(ctx context.Context, t target, token string, mode Mode, skipCache bool) (listing, error) {
+	name := cacheName(t)
+	if mode == AllowCache && !skipCache {
+		if models := d.Cache.load(name, MaxAge); models != nil {
+			return listing{models: models}, nil
+		}
+	}
+	body, err := d.fetchListing(ctx, t, token)
+	var refused refusal
+	if errors.As(err, &refused) {
+		if dropsOnRefusal(d.Catalog, t.id) {
+			return listing{}, refused
+		}
+		...
+	}
+	if err != nil {
+		return d.cachedOrNothing(name, skipCache), nil
+	}
+	if models, err := ParseListing(body); err == nil && len(models) > 0 {
+		d.Cache.save(name, body)
+		return listing{models: models, fetched: true}, nil
+	}
+	return d.cachedOrNothing(name, skipCache), nil
+}
+```
+
+Cache policy, refusal policy and the fallback choice are mixed into the I/O calls.
+
+## Request path: after
+
+```go
+func (d Discoverer) cacheThenProbe(ctx context.Context, t target, token string, mode Mode, skipCache bool) (listing, error) {
+	name := cacheName(t)
+	if useCache(mode, skipCache) {
+		if models := d.Cache.load(name, MaxAge); models != nil {
+			return listing{models: models}, nil
+		}
+	}
+	fetched := d.probe(ctx, t, token)
+	switch plan := afterProbe(fetched, dropsOnRefusal(d.Catalog, t.id)); plan.kind {
+	case planSave:
+		d.Cache.save(name, fetched.body)
+		return listing{models: fetched.models, fetched: true}, nil
+	case planRefuse:
+		return listing{}, plan.refusal
+	default:
+		return d.fallback(name, skipCache, plan.refusedKey), nil
+	}
+}
+```
+
+`probe` is one I/O step: fetch, then parse, returning a typed result. `afterProbe` is a
+decision you can test with a table and no server. The outer function lists the steps and
+branches on the plan.
+
+## Checklist before you finish
+
+- Every step's failure is in its `error` return; no flags the caller must poll.
+- Every I/O call is inside a named step; no decision is computed inline in an I/O step or
+  in the outer function.
+- Only the pump emits terminal events.
+- A new provider adds a state type and a decoder, not a new read loop.
+- Tests call decisions and `Push`/`Finish` directly with decoded events, without a reader
+  or a clock.
