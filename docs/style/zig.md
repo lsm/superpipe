@@ -43,7 +43,7 @@ in it is a named step.
    group them, for example in a storage struct with optional fields deinit'd by `defer`.
 6. **One loop for stream reading.** Stream reading is one reusable I/O step. A provider
    supplies a state type with `start(model) Event`, `push(gpa, decoded_event, *Events) !void`
-   and `finish(gpa, *Events) !Message`. A provider error is `error.ProviderFailed`, with its text
+   and `finish(gpa, now_ms, *Events) !Message`, where `now_ms: i64` is read by the loop. A provider error is `error.ProviderFailed`, with its text
    copied into the state. One shared loop owns read, cancellation checks (before each
    read and between events), keepalive, pushing events, the end-of-input flush, and mapping
    errors to the failure arm. Providers do not copy that loop.
@@ -107,7 +107,7 @@ const State = struct {
         }
     }
 
-    fn finish(self: *State, gpa: Allocator, out: *Events) !Message { ... }
+    fn finish(self: *State, gpa: Allocator, now_ms: i64, out: *Events) !Message { ... }
 };
 
 fn readStream(ctx: *const ThreadCtx, reader: *Reader) WorkerOutcome {
@@ -117,8 +117,8 @@ fn readStream(ctx: *const ThreadCtx, reader: *Reader) WorkerOutcome {
 }
 ```
 
-`stream_loop.run` reads, checks cancellation, sends keepalives, pushes events, calls
-`finish`, and turns any error into the failure arm. For `error.ProviderFailed` it moves
+`stream_loop.run` reads, checks cancellation, sends keepalives, pushes events, reads the
+clock once at the end and passes it to `finish`, and turns any error into the failure arm. For `error.ProviderFailed` it moves
 `state.provider_error` into an owned `Failure` and sets the field to null, so the provider's
 text survives and the top-level switch is the one that frees it. On success, `finish` moves
 the text out with `try self.text.toOwnedSlice(gpa)` into the returned `Message`, which then
@@ -177,4 +177,5 @@ returns an error: when allocation fails it falls back to a borrowed message with
   in the outer function.
 - The function that publishes the terminal event is the only one that can.
 - A new provider adds a state type and a decoder, not a new read loop.
-- Tests drive decisions and `push`/`finish` directly with decoded events, without a socket.
+- Tests drive decisions and `push`/`finish` directly with decoded events and a fixed `now_ms`,
+  without a socket or a clock.
