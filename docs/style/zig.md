@@ -42,8 +42,8 @@ in it is a named step.
    creates them (request, buffers, parser shared across steps) may the outer function
    group them, for example in a storage struct with optional fields deinit'd by `defer`.
 6. **One loop for stream reading.** Stream reading is one reusable I/O step. A provider
-   supplies a state type with `start() Event`, `push(decoded_event, *Events) !void` and
-   `finish(*Events) !Message`. A provider error is `error.ProviderFailed`, with its text
+   supplies a state type with `start(model) Event`, `push(gpa, decoded_event, *Events) !void`
+   and `finish(gpa, *Events) !Message`. A provider error is `error.ProviderFailed`, with its text
    copied into the state. One shared loop owns read, cancellation checks (before each
    read and between events), keepalive, pushing events, the end-of-input flush, and mapping
    errors to the failure arm. Providers do not copy that loop.
@@ -89,6 +89,10 @@ const State = struct {
         if (self.provider_error) |m| gpa.free(m);
     }
 
+    fn start(model: Model) Event {
+        return .{ .start = .{ .partial = Message.empty(model) } };
+    }
+
     fn push(self: *State, gpa: Allocator, ev: Event, out: *Events) !void {
         switch (ev) {
             .text_delta => |t| {
@@ -116,7 +120,10 @@ fn readStream(ctx: *const ThreadCtx, reader: *Reader) WorkerOutcome {
 `stream_loop.run` reads, checks cancellation, sends keepalives, pushes events, calls
 `finish`, and turns any error into the failure arm. For `error.ProviderFailed` it moves
 `state.provider_error` into an owned `Failure` and sets the field to null, so the provider's
-text survives and the top-level switch is the one that frees it. The worker stays a short
+text survives and the top-level switch is the one that frees it. On success, `finish` moves
+the text out with `try self.text.toOwnedSlice(gpa)` into the returned `Message`, which then
+owns it, so `defer state.deinit` frees only what is left and nothing in the `Message`
+dangles. The worker stays a short
 list of steps: build the request, send with retry, check the status, call `readStream`,
 and a top-level `switch (outcome)` that publishes once.
 
@@ -145,7 +152,8 @@ fn sendWithRetry(client: *HttpClient, target: *const Target, body: []const u8,
 
 What breaks the rule is the next function doing more inline. After the call, the outer
 function reads the error body, extracts the detail and formats the message, all in one block.
-Split it into `readErrorBody` (I/O, bounded) and `failureOutcome(status, body)` (decision).
+Split it into `readErrorBody` (I/O, bounded) and `failureOutcome(allocator, status, body)`
+(decision).
 The outer function then becomes:
 
 ```zig
