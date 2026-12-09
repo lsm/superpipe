@@ -29,22 +29,25 @@ in it is a named step.
 3. **One error channel.** Inside a step, every fallible call either propagates with `try`
    or handles the error explicitly with `catch |err|` (the retry step below does). Never
    `catch {}` and never `catch return` a default unless the fallback is a correct result;
-   when it is, a helper name or a short comment says why (`pushKeepaliveBestEffort`). A
+   when it is, a helper name says why (`pushKeepaliveBestEffort`), or a short comment does
+   where the codebase allows comments. A
    swallowed `OutOfMemory` while appending text turns a failure into a silently truncated
    success. A step has one failure representation: an error, with any provider text kept
    by its owner rather than in a second return arm.
 4. **One outcome.** The worker computes a single value, for example
    `union(enum) { success: Message, failure: Failure }`, where `Failure` holds the text
-   and whether it owns it, and one top-level function switches on it to publish and free. Nothing below the outer function
-   publishes a terminal event.
+   and whether it owns it, and one top-level function switches on it to publish and free.
+   Nothing below the outer function publishes a terminal event.
 5. **Cleanup with `defer`/`errdefer` next to the acquisition.** A resource with one owner
    is a scoped local freed by `defer`. Only when resources must outlive the step that
    creates them (request, buffers, parser shared across steps) may the outer function
    group them, for example in a storage struct with optional fields deinit'd by `defer`.
 6. **One loop for stream reading.** Stream reading is one reusable I/O step. A provider
-   supplies a state type with `start(model) Event`, `push(gpa, decoded_event, *Events) !void`
-   and `finish(gpa, now_ms, *Events) !Message`, where `now_ms: i64` is read by the loop. A provider error is `error.ProviderFailed`, with its text
-   copied into the state. One shared loop owns read, cancellation checks (before each
+   supplies a state type with `start(model) Event`, `push(gpa, Decoded, *Events) !void`
+   and `finish(gpa, now_ms, *Events) !Message`. `Decoded` is the provider's decoded event
+   union, `Event` is what the loop publishes, and `now_ms: i64` is read by the loop. A
+   provider error is `error.ProviderFailed`, with its text copied into the state. One
+   shared loop owns read, cancellation checks (before each
    read and between events), keepalive, pushing events, the end-of-input flush, and mapping
    errors to the failure arm. Providers do not copy that loop.
 7. **Explicit best effort.** If something really is best effort (a keepalive push), isolate
@@ -93,7 +96,7 @@ const State = struct {
         return .{ .start = .{ .partial = Message.empty(model) } };
     }
 
-    fn push(self: *State, gpa: Allocator, ev: Event, out: *Events) !void {
+    fn push(self: *State, gpa: Allocator, ev: Decoded, out: *Events) !void {
         switch (ev) {
             .text_delta => |t| {
                 try self.text.appendSlice(gpa, t);
@@ -118,14 +121,13 @@ fn readStream(ctx: *const ThreadCtx, reader: *Reader) WorkerOutcome {
 ```
 
 `stream_loop.run` reads, checks cancellation, sends keepalives, pushes events, reads the
-clock once at the end and passes it to `finish`, and turns any error into the failure arm. For `error.ProviderFailed` it moves
-`state.provider_error` into an owned `Failure` and sets the field to null, so the provider's
-text survives and the top-level switch is the one that frees it. On success, `finish` moves
+clock once at the end and passes it to `finish`, and turns any error into the failure arm.
+For `error.ProviderFailed` it moves `state.provider_error` into an owned `Failure` and sets
+the field to null, so the provider's text survives and the top-level switch is the one that frees it. On success, `finish` moves
 the text out with `try self.text.toOwnedSlice(gpa)` into the returned `Message`, which then
 owns it, so `defer state.deinit` frees only what is left and nothing in the `Message`
-dangles. The worker stays a short
-list of steps: build the request, send with retry, check the status, call `readStream`,
-and a top-level `switch (outcome)` that publishes once.
+dangles. The worker stays a short list of steps: build the request, send with retry, check
+the status, call `readStream`, and a top-level `switch (outcome)` that publishes once.
 
 ## Request path
 
@@ -153,8 +155,7 @@ fn sendWithRetry(client: *HttpClient, target: *const Target, body: []const u8,
 What breaks the rule is the next function doing more inline. After the call, the outer
 function reads the error body, extracts the detail and formats the message, all in one block.
 Split it into `readErrorBody` (I/O, bounded) and `failureOutcome(allocator, status, body)`
-(decision).
-The outer function then becomes:
+(decision). The outer function then becomes:
 
 ```zig
 if (status(response) != .ok) {
@@ -171,7 +172,7 @@ returns an error: when allocation fails it falls back to a borrowed message with
 
 ## Checklist before you finish
 
-- No `catch {}` in a step. Any remaining one is inside a helper or comment that says why.
+- No `catch {}` in a step. Any remaining one is inside a helper whose name says why.
 - Each step fails one way, every allocated error text has one owner, and that owner frees it.
 - Every I/O call is inside a named step; no decision is computed inline in an I/O step or
   in the outer function.
