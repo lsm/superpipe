@@ -10,9 +10,10 @@ Both kinds follow the same rules. The outer function runs the steps in order and
 success or failure in one place. It stays short because every decision and every I/O call
 in it is a named step.
 
-This style is for hand-written code. Do not build your own generic step runner
-(`func(ctx, []any) (any, error)`, registries keyed by string) to get it: Go cannot
-type-check one, so it moves errors from compile time to run time. The SuperPipe Go engine
+This style is for hand-written code. Do not build a step runner that erases step types
+with `any` (`func(ctx, []any) (any, error)`, registries keyed by string) to get it: Go
+cannot type-check one, so it moves errors from compile time to run time. Typed generics
+and small interfaces fit the style. The SuperPipe Go engine
 has that shape on purpose and pins its behavior with contract tests; use it as a library
 when you want an engine, not as a model for application code.
 
@@ -43,11 +44,14 @@ when you want an engine, not as a model for application code.
 5. **Cleanup with `defer` next to the acquisition.** `defer` the release right after
    acquiring a resource. The outer function owns anything that lives across steps.
 6. **One loop for stream reading.** Stream reading is one reusable I/O step. A provider
-   supplies a state type with `Start() Event`, `Push(data string, out *[]Event) error`
-   (decode first, then apply) and `Finish() (Message, error)`. One function owns read,
+   supplies a state type with `Start() Event`, `Decode(data string) (C, error)`,
+   `Push(chunk C, out *[]Event) error` and `Finish() (Message, error)`, where `C` is the
+   provider's decoded chunk type. One function owns read,
    cancellation checks (before each read and between events), keepalive, emitting, the
-   end-of-input flush, and the terminal event. Providers do not copy that loop. A small
-   interface (or a generic function over a state type parameter) is enough; no reflection.
+   end-of-input flush, and the terminal event. When `Push` fails, the loop first drains
+   the events it already appended for that chunk, then publishes the error, so progress
+   order is kept. Providers do not copy that loop. A small generic interface is enough; no
+   reflection.
 
 ## Stream reading: before
 
@@ -92,13 +96,14 @@ The same loop is copied into every provider.
 ## Stream reading: after
 
 ```go
-type streamState interface {
+type streamState[C any] interface {
 	Start() Event
-	Push(data string, out *[]Event) error
+	Decode(data string) (C, error)
+	Push(chunk C, out *[]Event) error
 	Finish() (Message, error)
 }
 
-func pump(ctx context.Context, sink *EventSink, s streamState, read ReadChunkFunc, clock Clock) {
+func pump[C any](ctx context.Context, sink *EventSink, s streamState[C], read ReadChunkFunc, clock Clock) {
 	msg, err := pumpEvents(ctx, sink, s, read, clock)
 	if err != nil {
 		sink.fail(err.Error())
@@ -107,21 +112,35 @@ func pump(ctx context.Context, sink *EventSink, s streamState, read ReadChunkFun
 	sink.emit(Event{Kind: EventDone, Message: &msg})
 }
 
-func (s *openAIState) Push(data string, out *[]Event) error {
-	chunk, err := decodeChunk(data)
+func pushOne[C any](sink *EventSink, s streamState[C], data string) error {
+	chunk, err := s.Decode(data)
 	if err != nil {
 		return err
 	}
-	if chunk.lateArguments() {
-		return errLateArguments
+	var out []Event
+	err = s.Push(chunk, &out)
+	for _, ev := range out {
+		sink.emit(ev)
 	}
-	s.apply(chunk, out)
+	return err
+}
+
+func (s *openAIState) Push(chunk openAIChunk, out *[]Event) error {
+	for _, d := range chunk.toolDeltas {
+		call, tracked := s.calls[d.index]
+		if tracked && !call.open {
+			return errLateArguments
+		}
+		s.appendArguments(d, out)
+	}
+	s.applyText(chunk, out)
 	return nil
 }
 ```
 
-`pumpEvents` holds the read loop once: keepalive, cancellation, read, feed, `Push`, drain
-`out` to the sink, flush, and `Finish`.
+`pumpEvents` holds the read loop once: keepalive, cancellation, read, feed, `pushOne`,
+flush, and `Finish`. Late arguments are a fact about stream state (the tool call is tracked
+but already closed), so `Push` detects them and returns the error; there is no flag to poll.
 
 ## Request path: before
 
@@ -167,7 +186,7 @@ func (d Discoverer) cacheThenProbe(ctx context.Context, t target, token string, 
 	fetched := d.probe(ctx, t, token)
 	switch plan := afterProbe(fetched, dropsOnRefusal(d.Catalog, t.id)); plan.kind {
 	case planSave:
-		d.Cache.save(name, fetched.body)
+		d.Cache.saveBestEffort(name, fetched.body)
 		return listing{models: fetched.models, fetched: true}, nil
 	case planRefuse:
 		return listing{}, plan.refusal
@@ -177,9 +196,17 @@ func (d Discoverer) cacheThenProbe(ctx context.Context, t target, token string, 
 }
 ```
 
-`probe` is one I/O step: fetch, then parse, returning a typed result. `afterProbe` is a
-decision you can test with a table and no server. The outer function lists the steps and
-branches on the plan.
+`probe` is one I/O step: fetch, then parse. It returns `probeResult{body, models, err}`,
+where `err` carries the transport, refusal or parse error unchanged, so `afterProbe` sees
+why the probe failed. `afterProbe` is a decision you can test with a table and no server:
+it picks save, refuse or fallback, and pulls the refused key out of a refusal error into
+`plan.refusedKey`. `d.fallback` returns the cached listing with that key still set, so a
+cache hit does not lose the refusal.
+
+`d.Cache.load` and `d.Cache.saveBestEffort` are named I/O steps, and the outer function
+calls them directly. Their best effort lives inside them: `load` treats a missing or
+unreadable entry as a miss and returns nil, and `saveBestEffort` logs a write failure
+instead of returning it, as its name says.
 
 ## Checklist before you finish
 
