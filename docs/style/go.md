@@ -10,8 +10,11 @@ Both kinds follow the same rules. The outer function runs the steps in order and
 success or failure in one place. It stays short because every decision and every I/O call
 in it is a named step.
 
-Do not build a generic step runner (`func(ctx, []any) (any, error)`, registries keyed by
-string): Go cannot type-check it, so it moves errors from compile time to run time.
+This style is for hand-written code. Do not build your own generic step runner
+(`func(ctx, []any) (any, error)`, registries keyed by string) to get it: Go cannot
+type-check one, so it moves errors from compile time to run time. The SuperPipe Go engine
+has that shape on purpose and pins its behavior with contract tests; use it as a library
+when you want an engine, not as a model for application code.
 
 ## Rules
 
@@ -92,7 +95,7 @@ The same loop is copied into every provider.
 type streamState interface {
 	Start() Event
 	Push(data string, out *[]Event) error
-	Finish() (AssistantMessage, error)
+	Finish() (Message, error)
 }
 
 func pump(ctx context.Context, sink *EventSink, s streamState, read ReadChunkFunc, clock Clock) {
@@ -181,8 +184,9 @@ branches on the plan.
 ## Checklist before you finish
 
 - Every step's failure is in its `error` return; no flags the caller must poll.
-- Every I/O call is inside a named step; no decision is computed inline in an I/O step or
-  in the outer function.
+- Every I/O call is a named step: a function or method that does only that I/O, such as
+  `d.Cache.load` or `d.probe`. The outer function may call it directly; no decision is
+  computed inline in an I/O step or in the outer function.
 - Only the pump emits terminal events.
 - A new provider adds a state type and a decoder, not a new read loop.
 - Tests call decisions and `Push`/`Finish` directly with decoded events, without a reader
