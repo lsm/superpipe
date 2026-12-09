@@ -1,11 +1,8 @@
 #!/usr/bin/env node
 // End-to-end check of what a user installs: build, pack, install the tarball into a
-// throwaway consumer project, then run and type-check it there. Also builds and runs a
-// throwaway Go module that imports the Go port through a replace directive.
+// throwaway consumer project, then run and type-check it there.
 //
 //   node scripts/verify-package.mjs            # build + pack + all surfaces
-//   node scripts/verify-package.mjs --no-go    # skip the Go consumer
-//   node scripts/verify-package.mjs --go-only  # only the Go consumer
 //   node scripts/verify-package.mjs --skip-build   # reuse the current dist/
 //   node scripts/verify-package.mjs --keep     # keep the consumer directory for inspection
 //
@@ -222,85 +219,33 @@ function makeConsumer(tarball) {
   return dir
 }
 
-function goConsumer() {
-  const dir = join(work, 'go-consumer')
-  mkdirSync(dir)
-  writeFileSync(
-    join(dir, 'go.mod'),
-    `module consumer\n\ngo 1.22\n\nrequire github.com/lsm/superpipe/go v0.0.0\n\nreplace github.com/lsm/superpipe/go => ${JSON.stringify(join(repo, 'go'))}\n`,
-  )
-  writeFileSync(
-    join(dir, 'main.go'),
-    `package main
-
-import (
-	"context"
-	"errors"
-	"fmt"
-
-	superpipe "github.com/lsm/superpipe/go"
-)
-
-func main() {
-	run, err := superpipe.Build("checkout", superpipe.Deps{"isBlocked": false},
-		superpipe.Input("userId"),
-		superpipe.Step("charge", func(_ context.Context, args []any) (any, error) {
-			id, _ := superpipe.Get[string](args, 0)
-			return "receipt-" + id, nil
-		}).In("userId").Out("receipt"),
-		superpipe.Not("isBlocked"),
-		superpipe.Output("receipt"),
-	)
-	if err != nil {
-		panic(err)
-	}
-	out, err := run.Run(context.Background(), "u-123")
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, cerr := run.Run(ctx, "u-123")
-	fmt.Println(out, err, errors.Is(cerr, superpipe.ErrAborted))
-}
-`,
-  )
-  return dir
-}
-
 try {
-  if (!args.has('--go-only')) {
-    if (!args.has('--skip-build')) check('build', () => (run('npm', ['run', 'build'], repo), ''))
-    let consumer
-    check('pack + install tarball', () => {
-      const tarball = packTarball()
-      consumer = makeConsumer(tarball)
-      const pkg = JSON.parse(readFileSync(join(consumer, 'node_modules/superpipe/package.json'), 'utf8'))
-      return `${pkg.name}@${pkg.version}`
-    })
-    if (consumer) {
-      const smokeRun = (file) => {
-        const out = run('node', [file], consumer, {}, 30_000).trim()
-        if (!out.startsWith(SMOKE_DONE)) {
-          throw new Error(`no '${SMOKE_DONE}' marker; output: ${out || '(empty)'}`)
-        }
-        return out
+  if (!args.has('--skip-build')) check('build', () => (run('npm', ['run', 'build'], repo), ''))
+  let consumer
+  check('pack + install tarball', () => {
+    const tarball = packTarball()
+    consumer = makeConsumer(tarball)
+    const pkg = JSON.parse(readFileSync(join(consumer, 'node_modules/superpipe/package.json'), 'utf8'))
+    return `${pkg.name}@${pkg.version}`
+  })
+  if (consumer) {
+    const smokeRun = (file) => {
+      const out = run('node', [file], consumer, {}, 30_000).trim()
+      if (!out.startsWith(SMOKE_DONE)) {
+        throw new Error(`no '${SMOKE_DONE}' marker; output: ${out || '(empty)'}`)
       }
-      check('ESM import', () => smokeRun('esm.mjs'))
-      check('CJS require', () => smokeRun('cjs.cjs'))
-      check('IIFE global Superpipe', () => smokeRun('iife.cjs'))
-      const tscArgs = ['--noEmit', '--strict', '--skipLibCheck', 'false', '--module', 'nodenext', '--moduleResolution', 'nodenext', '--target', 'es2022', '--lib', 'es2022,dom']
-      const typecheck = (file) => {
-        const tsc = join(dirname(createRequire(join(repo, 'package.json')).resolve('typescript/package.json')), 'bin/tsc')
-        return run('node', [tsc, ...tscArgs, file], consumer) || 'tsc exit 0'
-      }
-      check('types (ESM consumer)', () => typecheck('consumer.mts'))
-      check('types (CJS consumer)', () => typecheck('consumer.cts'))
-    }
-  }
-  if (!args.has('--no-go')) {
-    check('Go module consumer', () => {
-      const out = run('go', ['run', '.'], goConsumer(), { GOWORK: 'off', GOFLAGS: '-mod=mod' }).trim()
-      if (out !== 'receipt-u-123 <nil> true') throw new Error(`unexpected output: ${out}`)
       return out
-    })
+    }
+    check('ESM import', () => smokeRun('esm.mjs'))
+    check('CJS require', () => smokeRun('cjs.cjs'))
+    check('IIFE global Superpipe', () => smokeRun('iife.cjs'))
+    const tscArgs = ['--noEmit', '--strict', '--skipLibCheck', 'false', '--module', 'nodenext', '--moduleResolution', 'nodenext', '--target', 'es2022', '--lib', 'es2022,dom']
+    const typecheck = (file) => {
+      const tsc = join(dirname(createRequire(join(repo, 'package.json')).resolve('typescript/package.json')), 'bin/tsc')
+      return run('node', [tsc, ...tscArgs, file], consumer) || 'tsc exit 0'
+    }
+    check('types (ESM consumer)', () => typecheck('consumer.mts'))
+    check('types (CJS consumer)', () => typecheck('consumer.cts'))
   }
 } finally {
   if (args.has('--keep')) console.log(`kept ${work}`)

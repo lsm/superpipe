@@ -662,14 +662,6 @@ key) makes the factory a `TypedError`. This is types only: the runtime is the
 same, and `typed(deps)` without a registry and the untyped API keep `string`
 names.
 
-## Go Port
-
-SuperPipe also ships as a Go module — same semantics, idiomatic Go: one
-blocking `Run`, typed spec constructors instead of the string mini-grammar,
-`context.Context` cancellation, and `errors.Is`-checkable sentinels. See
-[`go/README.md`](go/README.md) for the user guide and
-[`docs/go-port-spec.md`](docs/go-port-spec.md) for the full contract.
-
 ## Coding Style
 
 [`docs/style/`](docs/style/) holds standalone prompts that carry SuperPipe's ideas into

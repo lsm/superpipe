@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Prove a SuperPipe change works where a user meets it. Shared setup and gates (build, type check, lint, zero-comments, contract suites, package lint) live here; the journeys/ directory holds one file per user surface (installed npm package, Go module, a behavior change end to end). Use before calling any change to src/, the build, package.json or go/ done.
+description: Prove a SuperPipe change works where a user meets it. Shared setup and gates (build, type check, lint, zero-comments, contract suites, package lint) live here; the journeys/ directory holds one file per user surface (installed npm package, a behavior change end to end). Use before calling any change to src/, the build or package.json done.
 ---
 
 # Verify SuperPipe
@@ -12,7 +12,6 @@ proof is a journey that observes the change through what a user installs.
 ## Setup
 
 - Node `^22.18.0 || >=24.11.0` (the locked tsdown refuses others), then `npm ci` at the repo root.
-- Go 1.22 or newer on `PATH` for anything under `go/`.
 - Run from the repo root on macOS or Linux (the script spawns `npm` directly, which Windows
   does not support). Nothing here needs network after `npm ci`.
 
@@ -29,14 +28,6 @@ npm run check:no-comments    # no comments in any tracked .ts file
 npm test                     # vitest, including the contract suites below
 npm run build                # dist/: CJS, ESM, .d.ts/.d.mts, IIFE bundles
 npm run lint:pkg             # publint + arethetypeswrong on the built package
-```
-
-For `go/`, from that directory:
-
-```bash
-files=$(gofmt -l .) && { echo "gofmt: ${files:-clean}"; test -z "$files"; }
-go vet ./...
-go test -race ./...
 ```
 
 The contract suites pin README behavior; a README change and its suite change together:
