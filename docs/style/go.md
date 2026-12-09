@@ -44,9 +44,9 @@ when you want an engine, not as a model for application code.
 5. **Cleanup with `defer` next to the acquisition.** `defer` the release right after
    acquiring a resource. The outer function owns anything that lives across steps.
 6. **One loop for stream reading.** Stream reading is one reusable I/O step. A provider
-   supplies a state type with `Start() Event`, `Decode(data string) (C, error)`,
-   `Push(chunk C, out *[]Event) error` and `Finish() (Message, error)`, where `C` is the
-   provider's decoded chunk type. One function owns read,
+   supplies a state type with `Start(now int64) Event`, `Decode(data string) (C, error)`,
+   `Push(chunk C, out *[]Event) error` and `Finish(now int64) (Message, error)`, where `C`
+   is the provider's decoded chunk type and the pump reads the clock to pass `now`. One function owns read,
    cancellation checks (before each read and between events), keepalive, emitting, the
    end-of-input flush, and the terminal event. When `Push` fails, the loop first drains
    the events it already appended for that chunk, then publishes the error, so progress
@@ -97,10 +97,10 @@ The same loop is copied into every provider.
 
 ```go
 type streamState[C any] interface {
-	Start() Event
+	Start(now int64) Event
 	Decode(data string) (C, error)
 	Push(chunk C, out *[]Event) error
-	Finish() (Message, error)
+	Finish(now int64) (Message, error)
 }
 
 func pump[C any](ctx context.Context, sink *EventSink, s streamState[C], read ReadChunkFunc, clock Clock) {
@@ -139,7 +139,7 @@ func (s *openAIState) Push(chunk openAIChunk, out *[]Event) error {
 ```
 
 `pumpEvents` holds the read loop once: keepalive, cancellation, read, feed, `pushOne`,
-flush, and `Finish`. Late arguments are a fact about stream state (the tool call is tracked
+flush, and `Finish`, passing `clock.Millis()` to `Start` and `Finish`. Late arguments are a fact about stream state (the tool call is tracked
 but already closed), so `Push` detects them and returns the error; there is no flag to poll.
 
 ## Request path: before
@@ -183,8 +183,8 @@ func (d Discoverer) cacheThenProbe(ctx context.Context, t target, token string, 
 			return listing{models: models}, nil
 		}
 	}
-	fetched := d.probe(ctx, t, token)
-	switch plan := afterProbe(fetched, dropsOnRefusal(d.Catalog, t.id)); plan.kind {
+	fetched, err := d.probe(ctx, t, token)
+	switch plan := afterProbe(fetched, err, dropsOnRefusal(d.Catalog, t.id)); plan.kind {
 	case planSave:
 		d.Cache.saveBestEffort(name, fetched.body)
 		return listing{models: fetched.models, fetched: true}, nil
@@ -196,9 +196,9 @@ func (d Discoverer) cacheThenProbe(ctx context.Context, t target, token string, 
 }
 ```
 
-`probe` is one I/O step: fetch, then parse. It returns `probeResult{body, models, err}`,
-where `err` carries the transport, refusal or parse error unchanged, so `afterProbe` sees
-why the probe failed. `afterProbe` is a decision you can test with a table and no server:
+`probe` is one I/O step: fetch, then parse. It returns `(probeResult, error)`, where the
+error is the transport, refusal or parse failure unchanged. The outer function passes that
+error to `afterProbe` rather than returning it, so `afterProbe` sees why the probe failed. `afterProbe` is a decision you can test with a table and no server:
 it picks save, refuse or fallback, and pulls the refused key out of a refusal error into
 `plan.refusedKey`. `d.fallback` returns the cached listing with that key still set, so a
 cache hit does not lose the refusal.
