@@ -8,16 +8,14 @@ SuperPipe is a pipeline engine for composing (a)sync operations with dependency 
 invariants (declared dataflow, one error channel, one continuation channel, one cancellation gate)
 live in the executor, not in call-site discipline.
 
-- `src/` is the TypeScript reference implementation, published to npm as `superpipe`.
-- `go/` is a Go port of the same core contract. `docs/go-port-spec.md` is the contract between
-  them: §4 lists the shared contracts, §2 the deliberate divergences.
+The TypeScript implementation lives in `src/` and is published to npm as `superpipe`. Other
+languages get the ideas as coding-style prompts in `docs/style/`, not as ports.
 
-A behavior change in `src/` is done only when the README, its contract suite, the Go spec and the
-Go port agree, unless §2 records it as a divergence.
+A behavior change in `src/` is done only when the README and its contract suite agree with it.
 
 ## Commands
 
-Building needs Node `^22.18.0 || >=24.11.0` (tsdown). CI tests on Node 22/24/26 and Go 1.22/stable.
+Building needs Node `^22.18.0 || >=24.11.0` (tsdown). CI tests on Node 22/24/26.
 
 ```bash
 npm test                    # vitest over test/**/*.test.mjs, imports src/ directly
@@ -26,9 +24,6 @@ npm run typecheck           # tsc on src, then on the type tests (test/typed.tes
 npm run lint                # biome check src test
 npm run check:no-comments   # fails on any comment in a tracked .ts file
 npm run build && npm run lint:pkg
-
-# from go/
-test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
 ```
 
 `Makefile` and `rollup.config.mjs` are dead leftovers; don't use or extend them.
@@ -37,7 +32,7 @@ test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
 
 - Biome: single quotes, no semicolons, trailing commas, 2-space indent, 100 columns.
 - No comments in any tracked `.ts` file. Only the directives in `scripts/strip-comments.mjs`'s
-  keep list are allowed. `.mjs`, `bench/` and Go files may have comments.
+  keep list are allowed. `.mjs` and `bench/` files may have comments.
 - Tests use vitest with chai-style `expect(x).to.equal(y)`.
 - README behaviors are pinned by contract suites; change them together:
   `test/flow-control-contract.test.mjs`, `test/exit-channel.test.mjs`,

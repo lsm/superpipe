@@ -3,7 +3,7 @@
 Use for any change to `src/`, the build config, `package.json` or the README examples.
 
 ```bash
-node scripts/verify-package.mjs --no-go
+node scripts/verify-package.mjs
 ```
 
 It runs `npm run build`, packs the tarball with `npm pack`, installs it into a fresh temp

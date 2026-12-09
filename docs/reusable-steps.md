@@ -84,36 +84,6 @@ so passing a part fails at the argument with that message.
 Carrying the context through a part needs the part to declare the context it reads; that is a
 follow-up design, not part of this slice (open question 2).
 
-## Go port
-
-Composition is not TypeScript-only: Go already composes a definition list, because `Build` takes
-`defs ...Def`. A part is a `[]superpipe.Def` and including it is `append`:
-
-```go
-owned := []superpipe.Def{
-	superpipe.Step("resolveOwner", resolveOwner).In("caller", "input").Out(superpipe.Result("outcome")),
-}
-defs := append([]superpipe.Def{superpipe.Input("input", "caller")}, owned...)
-run, err := superpipe.Build("goal.create", deps, append(defs,
-	superpipe.Step("createGoal", createGoal).In("outcome", "input").Out("outcome"),
-	superpipe.Output("outcome"),
-)...)
-```
-
-`Build` clones every definition, including its name slices, so a runner already built is a
-snapshot. The slice itself is not: `StepDef.In`/`.Out` change the definition they are called on,
-so calling `.In` or `.Out` again on a `*StepDef` kept in the slice changes every runner built
-afterwards from it (runner A built first still binds `caller`; runner B built after
-`step.In("input")` binds `input`). Go slices give
-composition, not a part that is immutable from declaration. The Go port needs no code; the
-named, frozen part API is TypeScript-only, and the slice records that in a row of §2 of
-`docs/go-port-spec.md`:
-
-| `sp.steps(name)` part and `.use(part)` | a `[]Def` slice spread into `Build` | Go composes variadic definition lists natively; a runner is a snapshot at `Build`, but the slice's definitions stay mutable until then, so declaration-time immutability and the part name are TypeScript-only |
-
-The `part` field of the description has no Go counterpart because Go has no `run.pipeline`
-(already recorded in §2).
-
 ## What stays unchanged
 
 - The executor, `Pipe`, `Fetcher` and `Producer`.

@@ -103,7 +103,6 @@ way other typed-builder problems surface today.
 - The untyped `superpipe(deps)(name)` and the declarative form: names stay `string`.
 - `typed(deps)` without a registry, including `tp<[A]>('name')`.
 - The runtime shape of `run.pipeline` (#91).
-- The Go port: types-only, nothing to port (its §2 row already covers `run.pipeline`).
 
 ## Acceptance cases
 

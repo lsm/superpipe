@@ -1,3 +1,9 @@
+Unreleased
+==========
+- Removed the Go port (`go/`) and its spec. Its runtime-typed `[]any` steps
+  could not carry the typed dataflow the TypeScript builder checks. The ideas
+  now ship as coding-style prompts in `docs/style/` (Go, Rust, Zig).
+
 0.21.0 2026-11-17
 =================
 - Added parts: `sp.steps(name).pipe(...)` declares a named, frozen run of
