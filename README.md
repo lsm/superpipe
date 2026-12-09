@@ -670,6 +670,11 @@ blocking `Run`, typed spec constructors instead of the string mini-grammar,
 [`go/README.md`](go/README.md) for the user guide and
 [`docs/go-port-spec.md`](docs/go-port-spec.md) for the full contract.
 
+## Coding Style
+
+[`docs/style/`](docs/style/) holds standalone prompts that carry SuperPipe's ideas into
+other languages as a way of writing code, not as a library.
+
 ## License
 
 [MIT](LICENSE)
