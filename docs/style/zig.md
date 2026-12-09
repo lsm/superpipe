@@ -26,21 +26,25 @@ in it is a named step.
    the same for synchronous and asynchronous code; only the call form changes.
    Cancellation is the codebase's cancel token (`?CancelToken`) or `std.Io` handle,
    checked inside the I/O step before each blocking call.
-3. **One error channel.** Inside a step, every fallible call uses `try`. Never `catch {}`
-   and never `catch return` a default unless the fallback is a correct result. Code
-   carries no comments, so a real fallback lives in a helper whose name says why
-   (`pushKeepaliveBestEffort`). A swallowed `OutOfMemory` while appending text turns a
-   failure into a silently truncated success.
+3. **One error channel.** Inside a step, every fallible call either propagates with `try`
+   or handles the error explicitly with `catch |err|` (the retry step below does). Never
+   `catch {}` and never `catch return` a default unless the fallback is a correct result;
+   when it is, a helper name or a short comment says why (`pushKeepaliveBestEffort`). A
+   swallowed `OutOfMemory` while appending text turns a failure into a silently truncated
+   success. A step has one failure representation: an error, with any provider text kept
+   by its owner rather than in a second return arm.
 4. **One outcome.** The worker computes a single value, for example
-   `union(enum) { success: Message, failure: OwnedSlice(u8) }`, and one top-level
-   function switches on it to publish and clean up. Nothing below the outer function
+   `union(enum) { success: Message, failure: Failure }`, where `Failure` holds the text
+   and whether it owns it, and one top-level function switches on it to publish and free. Nothing below the outer function
    publishes a terminal event.
-5. **Cleanup with `defer`/`errdefer` next to the acquisition.** The outer function owns
-   resources that live across steps (request, buffers, parser) in one storage struct whose
-   fields are optional and deinit'd by `defer`.
+5. **Cleanup with `defer`/`errdefer` next to the acquisition.** A resource with one owner
+   is a scoped local freed by `defer`. Only when resources must outlive the step that
+   creates them (request, buffers, parser shared across steps) may the outer function
+   group them, for example in a storage struct with optional fields deinit'd by `defer`.
 6. **One loop for stream reading.** Stream reading is one reusable I/O step. A provider
-   supplies a state type with `start() Event`, `push(decoded_event, *Events) !Flow` and
-   `finish(*Events) !Message`. One shared loop owns read, cancellation checks (before each
+   supplies a state type with `start() Event`, `push(decoded_event, *Events) !void` and
+   `finish(*Events) !Message`. A provider error is `error.ProviderFailed`, with its text
+   copied into the state. One shared loop owns read, cancellation checks (before each
    read and between events), keepalive, pushing events, the end-of-input flush, and mapping
    errors to the failure arm. Providers do not copy that loop.
 7. **Explicit best effort.** If something really is best effort (a keepalive push), isolate
@@ -75,22 +79,28 @@ fn readStream(ctx: *const ThreadCtx, reader: *Reader) WorkerOutcome {
 ## Stream reading: after
 
 ```zig
-const Flow = union(enum) { more, failed: []const u8 };
-
 const State = struct {
     text: std.ArrayList(u8) = .empty,
+    provider_error: ?[]u8 = null,
     ...
 
-    fn push(self: *State, gpa: Allocator, ev: Event, out: *Events) !Flow {
+    fn deinit(self: *State, gpa: Allocator) void {
+        self.text.deinit(gpa);
+        if (self.provider_error) |m| gpa.free(m);
+    }
+
+    fn push(self: *State, gpa: Allocator, ev: Event, out: *Events) !void {
         switch (ev) {
             .text_delta => |t| {
                 try self.text.appendSlice(gpa, t);
                 try out.append(gpa, .{ .text_delta = t });
             },
-            .api_error => |m| return .{ .failed = m },
+            .api_error => |m| {
+                self.provider_error = try gpa.dupe(u8, m);
+                return error.ProviderFailed;
+            },
             ...
         }
-        return .more;
     }
 
     fn finish(self: *State, gpa: Allocator, out: *Events) !Message { ... }
@@ -104,7 +114,9 @@ fn readStream(ctx: *const ThreadCtx, reader: *Reader) WorkerOutcome {
 ```
 
 `stream_loop.run` reads, checks cancellation, sends keepalives, pushes events, calls
-`finish`, and turns any error or `.failed` into the failure arm. The worker stays a short
+`finish`, and turns any error into the failure arm. For `error.ProviderFailed` it moves
+`state.provider_error` into an owned `Failure` and sets the field to null, so the provider's
+text survives and the top-level switch is the one that frees it. The worker stays a short
 list of steps: build the request, send with retry, check the status, call `readStream`,
 and a top-level `switch (outcome)` that publishes once.
 
@@ -134,14 +146,25 @@ fn sendWithRetry(client: *HttpClient, target: *const Target, body: []const u8,
 What breaks the rule is the next function doing more inline. After the call, the outer
 function reads the error body, extracts the detail and formats the message, all in one block.
 Split it into `readErrorBody` (I/O, bounded) and `failureOutcome(status, body)` (decision).
-The outer function then becomes
-`if (status != .ok) return failureOutcome(status, readErrorBody(allocator, &response))`.
-Here `readErrorBody` returns `?[]u8`, and `failureOutcome` is the decision. It never
-returns an error: when allocation fails it falls back to a borrowed message.
+The outer function then becomes:
+
+```zig
+if (status(response) != .ok) {
+    const body = readErrorBody(allocator, &response);
+    defer if (body) |b| allocator.free(b);
+    return failureOutcome(allocator, status(response), body);
+}
+```
+
+Here `readErrorBody` returns `?[]u8` the caller owns, and `failureOutcome` is the decision.
+It copies what it needs into an owned `Failure`, so freeing the body is safe. It never
+returns an error: when allocation fails it falls back to a borrowed message with
+`owned = false`.
 
 ## Checklist before you finish
 
-- No `catch {}` in a step. Any remaining one is inside a helper named for why.
+- No `catch {}` in a step. Any remaining one is inside a helper or comment that says why.
+- Each step fails one way, every allocated error text has one owner, and that owner frees it.
 - Every I/O call is inside a named step; no decision is computed inline in an I/O step or
   in the outer function.
 - The function that publishes the terminal event is the only one that can.
